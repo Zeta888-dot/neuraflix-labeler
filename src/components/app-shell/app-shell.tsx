@@ -53,7 +53,7 @@ const EXPANDED_WIDTH = "lg:pl-64";
    sidebar by the single <main> container below. */
 const READING_WIDTH = "max-w-[60rem]";
 const WIDE_WIDTH = "max-w-[88rem]";
-const WIDE_CONTENT_PREFIXES = ["/admin", "/ocr", "/review"];
+const WIDE_CONTENT_PREFIXES = ["/admin", "/ocr", "/review", "/vlm"];
 
 function contentWidthClass(pathname: string): string {
   const wide = WIDE_CONTENT_PREFIXES.some(
@@ -384,7 +384,7 @@ function UserMenu({
               {user.role}
             </p>
           </div>
-          <ThemeMenuItem />
+          <ThemeMenuItem onSelect={() => closeMenu(true)} />
           <Link
             href="/account"
             role="menuitem"

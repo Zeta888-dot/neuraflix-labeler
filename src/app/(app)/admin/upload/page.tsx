@@ -8,7 +8,8 @@ import {
   getUploadStatus,
 } from "@/lib/admin/upload/upload-server";
 import { getProfile, getSessionUser } from "@/lib/auth";
-import { UploadWorkspace } from "./upload-client";
+import { getVlmAdminStatus, getVlmBatches } from "@/lib/vlm/import-server";
+import { AdminUploadTabs } from "./upload-tabs";
 
 export const metadata: Metadata = {
   title: "Upload data",
@@ -21,7 +22,7 @@ export default function AdminUploadPage() {
     <>
       <PageHeader
         title="Upload data"
-        description="Admin only. Load instructions or conversations in chunks, resume by selecting the same file, and review row errors."
+        description="Admin only. Load text in chunks, or load a prepared vision dataset with its images, resume by selecting the same file, and review row errors."
       />
       <Suspense fallback={<UploadSkeleton />}>
         <UploadLoader />
@@ -37,16 +38,21 @@ async function UploadLoader() {
   const profile = await getProfile(user.id);
   if (!profile || profile.role !== "admin") notFound();
 
-  const [status, sources] = await Promise.all([
+  const [status, sources, vlmStatus, vlmBatches] = await Promise.all([
     getUploadStatus(),
     getImportSources(20),
+    getVlmAdminStatus(),
+    getVlmBatches(50),
   ]);
 
   return (
     <div className="mt-6">
-      <UploadWorkspace
+      <AdminUploadTabs
         initialStatus={status}
         initialSources={sources ?? []}
+        initialVlmStatus={vlmStatus}
+        initialVlmBatches={vlmBatches}
+        userId={user.id}
       />
     </div>
   );

@@ -49,11 +49,21 @@ Only status approved is exported (flag --include-unreviewed for OCR). Splits are
 - sft_multiturn/train.jsonl, val.jsonl: {"id","messages":[all turns with roles]}.
 - parallel/train.jsonl, val.jsonl: {"id","type":"instruction|input|response|turn","en","khw"} for the English to Khowar translation model.
 - ocr/: the DeepSeek-OCR-2 training layout documented in reference/PORTING.md (images, train and val jsonl and txt, charset, manifest), with unique file names across pages.
+- vlm/train.jsonl, vlm/val.jsonl: {"id","messages":[{"role":"user","content":[{"type":"image","image":"images/<item_uuid>.<webp|jpg>"},{"type":"text","text":"<khowar question>"}]},{"role":"assistant","content":[{"type":"text","text":"<khowar answer>"}]}]}. The image entry appears in the first user message only. vlm/images/ holds the local verified image of each item, and vlm/manifest.json carries the per item provenance: source name, source row ids, image url, source sha256, license and attribution.
+- vlm/llava/train.json, val.json (optional, skipped with --no-llava): the LLaVA shape {"id","image","conversations":[{"from":"human"|"gpt","value"}]} with the same images.
 - manifest.json (counts, split sizes, schema version, normalization applied, date; no personal data) and contributors.csv (pseudonymous ids only, admin use).
 Chat templates are NOT pre-applied; training uses tokenizer.apply_chat_template. Do not assume Qwen-3.5 specifics.
 
 ## 9. Storage policy: Supabase is a buffer
 Text rows stay in Postgres. OCR images live in Supabase Storage only until synced. scripts/sync.ts (service role, run locally with `npm run sync`): download every not yet exported ocr line to data/ocr/<page_id>/line_<idx>.webp, verify count and bytes, mark exported_at, and only with --commit delete the files from Storage and set purged_at (labels stay in the database). Default is a dry run. Optional --push-hf uploads the export to a private Hugging Face dataset repo as offsite backup. The admin storage meter sums bytes of non purged lines against OCR_STORAGE_QUOTA_MB (default 400): warn at 60 percent, block new OCR page uploads at 80 percent while the other modules keep working. A keep-alive GitHub Action pings a tiny endpoint every 3 days so the free project does not pause (later phase).
+
+## 9a. VLM data (image plus text)
+
+The VLM module follows the same buffer rule with its own meter. One image is one sample and may carry many turns, because the primary source, `allenai/pixmo-ask-model-anything`, has one row per question and answer for the same image. Images are downloaded and verified offline by a local prep script, never by the app. A prepared row keeps `image_source_sha256` for the original download and `image_sha256` for the final WebP. The browser checks only `image_sha256` against the file it reads, because resizing changes the hash; `image_source_sha256` is provenance. `npm run prep:vlm -- --verify --out <folder>` re-decodes every prepared image and matches every file hash without downloading. A chunk holds at most 20 samples. Items live in `vlm_items`, images in the private `vlm-images` bucket, against `vlm_quota_mb` (default 250), warn at 60 percent and block at 80 percent.
+
+`scripts/sync.ts` downloads each approved item image to `data/vlm/<item_id>/image.<ext>` and verifies bytes, extension and sha256. `scripts/purge-ocr.ts --vlm` deletes the Storage object only after that local copy exists, has the right size and matches the sha256, then sets `image_purged_at`. Export reads the local copy, so a purged sample still exports. An item is skipped only when its local image is missing, and never silently.
+
+Attribution is required: `LICENSES.md` names Ai2 PixMo-AskModelAnything, ODC-BY-1.0, the dataset card research and educational intent, and the Claude-generated answers under Anthropic terms. The same block is copied into every prepared dataset folder and into `vlm/manifest.json`.
 
 ## 10. Phases (one at a time, wait for my go-ahead)
 - L0: scaffold, tokens, fonts, shell with sidebar, auth, consent, profiles, full SQL migration (0001_init.sql, written but not run), Guidelines page, honest empty dashboard.
@@ -64,3 +74,4 @@ Text rows stay in Postgres. OCR images live in Supabase Storage only until synce
 - L5: Review queue, roles, admin dashboard with counts and storage meter.
 - L6: Export script and sync script (formats in sections 8 and 9), dataset notes.
 - L7: Hardening (rate limits, accessibility, performance, Google login, keep-alive Action) and integration with neuraflix.si (Contribute link and an info page).
+- V1 to V6: the VLM data module (image plus text translation, review, export). Planned in `docs/VLM_PLAN.md`. V1 (schema, bucket and pure rules), V2 (dataset prep and admin import) and V3 (contributor workspace) are implemented. `data/prep/pixmo-50` is the first prepared dataset, the prepared hash bug is fixed, and the admin VLM tab is in `/admin/upload`. The V2 commit bug is fixed by `0016_vlm_commit_fix.sql`; apply it before retrying a batch. V3 adds `/vlm`, per-turn Khowar fields, IndexedDB drafts, image zoom, submit, skip and flag, and the `0017_vlm_drafts.sql` migration. V4 review and approval UI is next, after the user's go-ahead.

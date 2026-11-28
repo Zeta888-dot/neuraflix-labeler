@@ -1,6 +1,6 @@
 # Handoff
 
-Status: L0 to L7a are implemented. L8a (admin instruction import), L8a-ux (labeling, translation layout and photo straightening), L8b (conversation import) and the review reject and reopen work are in the working tree, uncommitted. `0009_hardening.sql`, `0010_import_text.sql`, `0011_review_reopen.sql` and `0012_import_conversations.sql` are written but are not applied by this repo. `0013_skip_items.sql` is written and needs to be applied before Skip works as described below. `0014_import_delete.sql` is written and needs 0013 applied first.
+Status: L0 to L7a are implemented. L8a (admin instruction import), L8a-ux (labeling, translation layout and photo straightening), L8b (conversation import) and the review reject and reopen work are in the working tree, uncommitted. `0009_hardening.sql`, `0010_import_text.sql`, `0011_review_reopen.sql` and `0012_import_conversations.sql` are written but are not applied by this repo. `0013_skip_items.sql` is written and needs to be applied before Skip works as described below. `0014_import_delete.sql` is written and needs 0013 applied first. V1, V2 and V3 of the VLM data module are in the working tree: `0015_vlm_core.sql`, `0016_vlm_commit_fix.sql` and `0017_vlm_drafts.sql` are written and not applied by this repo, the pure rules live in `src/lib/vlm`, `data/prep/pixmo-50` is a local prepared dataset, the admin VLM tab is in `/admin/upload`, and the contributor workspace is `/vlm`. The V2 import bug found in the browser is fixed in 0016: PostgreSQL has no `ends_with(text, text)`, so every chunk failed after its images had uploaded. V2 rows carry both the original source hash and the final prepared WebP hash. V3 adds per-turn drafts, image zoom, and contributor skip and flag behavior. See "V1 VLM core", "V2 VLM prep and admin import", "V2 import fixes" and "V3 VLM contributor workspace" below and `docs/VLM_PLAN.md`.
 
 ## How to run
 
@@ -19,8 +19,9 @@ Environment variable names only: `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABA
 4. Apply `supabase/migrations/0010_import_text.sql` for the admin text import if it is not applied yet. It is safe to run again and is not applied by this repo.
 5. Apply `supabase/migrations/0011_review_reopen.sql` for the reject reasons and the admin reopen RPC, then `supabase/migrations/0012_import_conversations.sql` for the conversation import. Run 0012 after 0010. Both are safe to run again and neither is applied by this repo.
 6. Apply `supabase/migrations/0013_skip_items.sql` for Skip memory, then `supabase/migrations/0014_import_delete.sql` for admin deletion of imported items. Run them in that order, after 0012. Both are safe to run again and neither is applied by this repo.
-7. `0009` adds the submission rate limits, the plain text trigger, `health_ping()` and its grants. Until it is applied, `/api/health` returns 503 and the new limits are not enforced.
-8. The first admin already exists. Later role changes use Admin, Users, or SQL:
+7. Apply `supabase/migrations/0016_vlm_commit_fix.sql` after `0015_vlm_core.sql`, then apply `supabase/migrations/0017_vlm_drafts.sql` for the V3 contributor workspace. Both are safe to run again. Neither is applied by this repo. Run `supabase/tests/vlm_v3_smoke.sql` in the SQL editor after 0017; it rolls back.
+8. `0009` adds the submission rate limits, the plain text trigger, `health_ping()` and its grants. Until it is applied, `/api/health` returns 503 and the new limits are not enforced.
+9. The first admin already exists. Later role changes use Admin, Users, or SQL:
 
 ```sql
 update public.profiles p set role = 'reviewer'
@@ -227,6 +228,244 @@ L6: run `npm run sync` (dry run), then `sync --commit` for one approved page, `e
 
 L7a browser checks: keyboard focus rings, dialog focus return, skip link, the review single-key shortcuts outside form controls, 44px touch targets on a coarse pointer, 360px width, reduced motion, and both themes for muted text contrast.
 
+## V1 VLM core
+
+Scope: the database, the private bucket and the pure rules for the VLM (image plus text) module. There is no UI in this phase, so no route or sidebar changes are expected.
+
+Files:
+
+- `supabase/migrations/0015_vlm_core.sql` (new): `vlm_batches`, `vlm_batch_chunks`, `vlm_batch_errors`, `vlm_items`, `vlm_translations`, `vlm_claims`, `vlm_skips`, `vlm_deletions`, the `vlm-images` bucket and its seven object policies (including the V2 admin delete policy), the VLM settings, and the admin, storage and contributor RPCs. Item rows carry `source_name`, `source_row_ids`, `source_item_id`, `image_url`, `image_source_sha256`, `license` and `attribution`.
+- `src/lib/vlm/types.ts`, `limits.ts`, `hash.ts`, `tokens.ts`, `paths.ts`, `format.ts`, `validate.ts` and their tests. Grouping a repeated image with many question and answer rows into one sample lives in `format.ts`.
+- `src/lib/khowar.ts`: two script ratio constants exported so the VLM locked part rule uses the same numbers. Behaviour unchanged.
+- `package.json`: `test:vlm` added, and the VLM tests are also part of `test:core`.
+
+Apply 0015 by hand: open the Supabase SQL editor, paste the whole file and Run. It is idempotent, so run it twice to prove it. It is not applied by this repo, and nothing under `src/` uses it yet.
+
+After applying, check in the SQL editor:
+
+- `select * from public.vlm_items limit 1;` returns zero rows without error.
+- `select id, public from storage.buckets where id = 'vlm-images';` returns the bucket with `public = false`.
+- `select * from public.vlm_storage_status();` returns 0 used and 250 MB quota.
+- `select public.vlm_admin_status();` returns the jsonb payload when the SQL editor session has a role, or raises `ADMIN_AUTH_REQUIRED` otherwise. That error is the correct answer outside the app.
+- Re-running 0015 produces no error and no duplicate policy.
+
+Browser check for V1: run `npm run dev`, sign in, and confirm the existing pages are unchanged. There is no `/vlm` route yet.
+
+Current tests for the whole tree after V3 are listed in the V3 section below. The V1 baseline was `npm run test:vlm` 115 passing and `npm run test:core` 284.
+
+Rollback: run
+
+```sql
+drop table if exists public.vlm_deletions, public.vlm_skips, public.vlm_claims,
+  public.vlm_translations, public.vlm_items, public.vlm_batch_errors,
+  public.vlm_batch_chunks, public.vlm_batches cascade;
+drop function if exists public.claim_next_vlm();
+drop function if exists public.release_vlm_claim(uuid);
+drop function if exists public.skip_vlm_item(uuid);
+drop function if exists public.clear_vlm_skips();
+drop function if exists public.skipped_vlm_count();
+drop function if exists public.submit_vlm_translation(uuid, jsonb);
+drop function if exists public.report_vlm_issue(uuid, text);
+drop function if exists public.vlm_create_batch(text, bigint, text, text, integer, integer);
+drop function if exists public.vlm_verify_resume(uuid, integer, bigint, bigint, text);
+drop function if exists public.vlm_commit_chunk(uuid, integer, bigint, bigint, text, jsonb, jsonb, boolean);
+drop function if exists public.vlm_set_batch_status(uuid, text);
+drop function if exists public.vlm_batch_status(uuid);
+drop function if exists public.vlm_batches(integer);
+drop function if exists public.vlm_batch_errors(uuid, integer, integer);
+drop function if exists public.vlm_delete_preview(uuid);
+drop function if exists public.vlm_batch_items(uuid, integer, integer);
+drop function if exists public.vlm_delete_batch(uuid, boolean, text);
+drop function if exists public.vlm_item_delete_preview(uuid);
+drop function if exists public.vlm_delete_item(uuid, boolean, text);
+drop function if exists public.vlm_deletion_log(integer);
+drop function if exists public.vlm_admin_status();
+drop function if exists public.vlm_storage_status();
+drop function if exists public.vlm_can_read_image(text);
+drop function if exists public.vlm_khowar_error(text);
+drop function if exists public.vlm_token_sequence(text);
+drop function if exists public.vlm_english_hash(text, jsonb);
+drop function if exists public.vlm_normalize(text);
+delete from public.app_settings where key like 'vlm\_%' or key = 'upload_pause_vlm_percent';
+drop policy if exists "vlm-images: read own prefix" on storage.objects;
+drop policy if exists "vlm-images: staff read" on storage.objects;
+drop policy if exists "vlm-images: claim read" on storage.objects;
+drop policy if exists "vlm-images: insert own prefix" on storage.objects;
+drop policy if exists "vlm-images: update own prefix" on storage.objects;
+drop policy if exists "vlm-images: delete own prefix" on storage.objects;
+drop policy if exists "vlm-images: admin delete" on storage.objects;
+delete from storage.buckets where id = 'vlm-images';
+```
+
+Then remove `src/lib/vlm`, the `test:vlm` script entry and the VLM test names in `test:core`, and revert the two constant exports in `src/lib/khowar.ts`.
+
+Known gap by design: `vlm_delete_batch`, `vlm_delete_item` and `vlm_batch_items` read `review_log` with `kind = 'vlm'`. That kind is only allowed after `0018_vlm_review.sql`, which is V4. Until then those reads simply find nothing, which is correct because no VLM review can exist yet. Do not add the kind to 0015.
+
+## V3 VLM contributor workspace
+
+Scope: claim one image sample, see the image and every English turn, type Khowar per turn, save a browser draft, submit, skip, flag, and keep per-turn progress. V3 adds the contributor route and sidebar entry. There is no review, approval, export, sync or purge UI in this phase.
+
+Migration: `supabase/migrations/0017_vlm_drafts.sql`, after 0016. It is idempotent and not applied by this repo. It:
+
+- Adds `vlm_items.kind` as `qa` or `caption`, backfills every existing row as `qa`, and adds a kind and status index.
+- Adds the closed `vlm_translation_turns` table with `translation_id`, `turn_index`, nullable `draft_text`, `final_text`, `translation_source` (`human` or `ai_draft_edited`), `edit_distance` and `created_at`. It has RLS, no policy and no direct grant. It backfills old `vlm_translations.turns` as human turns with distance 0.
+- Adds `vlm_edit_distance(text, text)`, a core-only exact Levenshtein over normalized text. It is not granted to app users.
+- Adds `vlm_work_status()` so the workspace can show the hourly count, the open queue count and the readable pause reason. It pauses on the database pause, the VLM storage pause and the 60 submissions per hour limit. The open queue threshold is reported but does not pause contributors; it pauses imports, because pausing the queue that must drain would deadlock.
+- Replaces `claim_next_vlm()` with `out_kind` and a `pg_advisory_xact_lock(hashtext('vlm_claim_next')::bigint)` around the pick, so two accounts cannot claim the same sample. Grants are re-applied because the return type changed.
+- Adds `renew_vlm_claim(uuid)` for an expired or image-failure retry. It refuses another live claim, an already submitted sample and a skipped sample.
+- Replaces `submit_vlm_translation(uuid, jsonb)`. It still validates the turn count, roles, tokens, script and rate limit. It now rejects an unchanged draft with `DRAFT_UNCHANGED`, stores one `vlm_translation_turns` row per turn, records `ai_draft_edited` and the distance when a draft differs, and keeps the caption prompt fixed so it cannot be rewritten.
+- Replaces `report_vlm_issue(uuid, text)` so a flag writes the report, adds a `vlm_skips` row for that contributor and releases the claim. The item stays open for other contributors and readable by staff. It is not retired globally.
+- Replaces `vlm_commit_chunk` so the import stores `kind = 'caption'` only when the sample says so, and defaults to `qa`. The suffix check uses `right(...)`, not `ends_with`.
+
+Files:
+
+- `src/app/(app)/vlm/page.tsx`, `loading.tsx`, `actions.ts`.
+- `src/app/(app)/vlm/vlm-workspace.tsx`, `vlm-turn-card.tsx`, `vlm-image-viewer.tsx`, `vlm-lightbox.tsx`.
+- `src/lib/vlm/client.ts`: claim, workspace and result shapes, the claim row parser and the readable RPC error mapping.
+- `src/lib/vlm/drafts.ts`: user and item scoped IndexedDB drafts, draft record parser, clear and the remembered lightbox zoom.
+- `src/lib/vlm/workspace.ts`: exact edit distance, source derivation, unchanged rejection, submission builder, per-turn completeness, skip advancement and machine draft seeding.
+- `src/lib/vlm/types.ts`, `validate.ts`, `format.ts`, `limits.ts`, `admin.ts`, `import-client.ts` and `vlm-actions.ts`: `kind` is carried through parsed rows, samples, the import payload and the admin commit payload. A mixed kind for one image is reported as `mixed_kind`.
+- Tests: `workspace.test.ts`, `drafts.test.ts`, `client.test.ts`, the kind cases in `format.test.ts`, and the 0017 static SQL guards in `sql-security.test.ts`.
+- `src/components/app-shell/nav-items.ts` and `app-shell.tsx`: the `/vlm` sidebar entry and the wide content width.
+- `supabase/tests/vlm_v3_smoke.sql`: a rollback smoke for work status, claim, renew, unchanged draft, edited draft, fixed caption prompt, second contributor conflict, flag skip, clear skips, kind aware commit, the database and storage pauses, and the check that the open import queue does not pause contributors.
+
+Layout and behavior:
+
+- Image first, English turn text second, Khowar field under each turn. The image opens a full-screen lightbox. Zoom is 1 to 3, remembers the last value in this browser and applies when the lightbox next opens.
+- Tokens such as `<image>` are chips and not editable. A caption prompt that is already Khowar is shown read only. The client recomposes the fixed parts, and the SQL compares the token sequence and fixed Khowar text again.
+- Save draft writes to IndexedDB under the user id and item id. Reload restores the same parts. Empty and invalid records are ignored. A read or write failure is shown with a retry button.
+- Submit stays disabled until every editable turn has text. Validation errors focus the first field. Length warnings show a panel and require a second Submit anyway action.
+- Skip calls `skip_vlm_item`, then claims again. The client checks that the next item id is different. If the database ever returns the same id, the action releases it and tries once more, then shows an error instead of staying on the same card. This is the instruction-screen skip bug guard.
+- Flag opens a note dialog, stores a report, skips the item for that contributor and loads a different sample. The image stays open and readable by staff.
+- Paused states show the reason and a Check again button. Empty shows the honest empty state and the Start over button when this contributor skipped samples. Claim, image, draft, submit, skip, flag and policy failures all show readable text and offer retry.
+- The page is usable at 360 px. The image scales, the turn cards stack, the fields and action buttons are full width, and the wide app shell is used on larger screens.
+
+Apply and check:
+
+1. Paste `0016_vlm_commit_fix.sql`, then `0017_vlm_drafts.sql`, into the Supabase SQL editor. Run `supabase/tests/vlm_v3_smoke.sql` after 0017. It ends with ROLLBACK and must print `VLM V3 smoke passed`.
+2. Start `npm run dev` and sign in with two contributor accounts.
+3. Account A opens `/vlm`. Confirm the image, the English turns, the locked `<image>` chip and the Khowar field under each turn. Click the image, zoom, close with Escape and confirm focus returns to the image button.
+4. Type a partial draft, press Save draft, reload and confirm the same text returns. Clear the text, reload and confirm no empty draft is offered.
+5. Submit before every turn is filled. Confirm the button is disabled and no request is sent. Fill one turn and confirm progress and the per-turn complete marker move.
+6. In Account A, claim a sample. In Account B, open `/vlm` and confirm it gets a different sample. Account B must not show Account A's draft because drafts are user scoped in this browser.
+7. Press Skip twice and note the sample id. Each press must show a different id. Continue until the queue is empty, confirm the Start over state, then press Start over.
+8. Press Flag on one sample, add a note and submit. Confirm the next sample loads. In the SQL editor, check `report_issues` has the row and `vlm_skips` has the contributor skip.
+9. Submit a complete sample. Confirm the next sample loads, the hourly count moves and the item becomes `complete` when its target count is reached.
+10. Apply a low `upload_pause_vlm_percent` or set `upload_pause_open_vlm` low and reload `/vlm`. Confirm the paused reason is readable and Check again works. Restore the settings.
+11. At 360 px, repeat the image, text, field, Save, Submit, Skip and Flag checks. Confirm no horizontal page scroll.
+
+Supabase checks:
+
+```sql
+select column_name, data_type, is_nullable
+  from information_schema.columns
+ where table_schema = 'public' and table_name = 'vlm_items'
+   and column_name = 'kind';
+
+select kind, status, count(*) from public.vlm_items group by kind, status;
+
+select translation_source, count(*), sum(edit_distance)
+  from public.vlm_translation_turns group by translation_source;
+
+select * from public.vlm_work_status();
+
+select item_id, contributor_id, expires_at from public.vlm_claims order by expires_at desc limit 10;
+select item_id, contributor_id from public.vlm_skips order by created_at desc limit 10;
+select kind, item_id, contributor_id, note, created_at
+  from public.report_issues where kind = 'vlm' order by created_at desc limit 10;
+```
+
+`vlm_work_status()` needs an app session for a real `auth.uid()`. In the SQL editor it raises an authentication error, which is expected.
+
+Current tests after V3: `npm run test:vlm` (150 passing), `npm run test:core` (319), `npm run test:export` (28), `npm run test:ocr` (30), `npm run test:upload` (66), `npx tsc --noEmit` clean, `npm run lint` clean and `npm run build` clean. V3 has no real AI draft generation. `machineDrafts` stays null in normal use, but the UI, source rule and SQL support a present draft as editable with a visible note.
+
+Rollback up to V3: apply the V1 rollback block above, then run `drop table if exists public.vlm_translation_turns; drop function if exists public.vlm_work_status(); drop function if exists public.renew_vlm_claim(uuid); drop function if exists public.vlm_edit_distance(text, text);`. Re-run 0015 and 0016 if the earlier V1 rollback is not wanted. Then remove the `/vlm` files, the sidebar entry, the `/vlm` wide prefix, the new V3 test files and the VLM test names from `package.json`.
+
+Known limits: `0016` and `0017` are not applied in the test Supabase project. The SQL smoke and the two-account browser path must be run by hand. The exact Levenshtein is intentionally simple and has not been load-tested on full 4000 character drafts. V3 has no OCR, instruction or conversation table changes. V4 review and approval UI is not built.
+
+## V2 VLM prep and admin import
+
+Scope: prepare a local image plus turn dataset and import it from `/admin/upload` in resumable chunks. Images never pass through a server action or a URL proxy. This phase adds no route and no schema beyond the admin Storage delete policy in 0015.
+
+Files:
+
+- `docs/VLM_PLAN.md`: V3 is `0017_vlm_drafts.sql`, V4 is `0018_vlm_review.sql`, and the V5 rule is that only human submitted and approved final text may enter the export. The V2 commit fix is `0016_vlm_commit_fix.sql`.
+- `scripts/prep-vlm-dataset.ts` and `scripts/lib/prep-vlm.ts` with tests: download PixMo rows with `--limit` style row scanning, group by image, verify the source sha256, drop dead links and mismatches, filter question and answer length, resize to a 1024 px long side as WebP, write LLaVA JSONL, images and `prep-report.json`. Each row keeps `image_source_sha256` for the original download and `image_sha256` for the final WebP. The final pass, also available as `--verify`, re-reads every output image, recomputes its hash and decodes it with sharp. The run is resumable from a local cache, defaults to eight workers, uses https only, timeouts, retries with backoff, download and stored size caps, MIME checks and safe Ctrl+C.
+- `data/prep/pixmo-50`: 50 prepared rows, 50 WebP images, `prep-report.json` and a copied `LICENSES.md`. The report records 800 scanned rows, 589 image groups, 50 kept and 539 not kept. Of those, 127 groups were rejected (36 dead links, 13 sha mismatches, 22 unsafe URLs, 1 not an image, 55 without a usable pair) and the rest were beyond the 50 sample target. It also records 295 turns dropped by the length filter, 168 turns written, the 15 MB source and 5 MB stored image caps, and 3,493,564 bytes written. The report has `bytesDownloaded: 0` because the final run resumed from the local source cache, and `verification` reports 50 rows, 50 images, 3,493,564 bytes and no issues. Each row has a source hash and a different final WebP hash.
+- `LICENSES.md` at the root: PixMo attribution, ODC-BY-1.0 for images, the Claude generated answer terms, and removal notes.
+- `src/lib/vlm/zip.ts`: dependency free central directory reader for stored and deflated entries, with zip slip, encryption, ZIP64 rejection, CRC and size caps.
+- `src/lib/vlm/image-source.ts`: folder and zip path matching, exact path after removing the selected root, base name, stem and row id fallback, with ambiguity errors.
+- `src/lib/vlm/chunk-preview.ts`: byte line reader, group safe chunking, row offset lookup, exact row range reads, and the resume content hash.
+- `src/lib/vlm/image-size.ts`, `image-client.ts` and `import-client.ts`: browser decode and orientation, 1024 px resize, WebP at 80 percent with JPEG fallback, 5 MB stored cap, sha256, Storage upload with retries, and the server payload builder. `import-client.test.ts` covers the prepared hash check.
+- `src/lib/vlm/admin.ts`, `import-server.ts` and `admin.test.ts`: parsers for status, batches, errors, items, delete previews and delete results, plus the admin reads.
+- `src/app/(app)/admin/upload/vlm-actions.ts`: admin checked server actions for status, batch list, errors, items, create or resume, resume verification, chunk commit, status changes and safe deletes.
+- `src/app/(app)/admin/upload/upload-tabs.tsx`, `vlm-upload-panel.tsx` and `page.tsx`: the VLM tab, file and image selection, preview, progress, storage meter, batch list, row errors, sample list and delete dialogs. The existing text workspace is wrapped, not rewritten.
+- `package.json`: `sharp` as an explicit devDependency for the Node WebP encoder, `prep:vlm`, and the new test files in `test:vlm` and `test:core`.
+- `supabase/migrations/0015_vlm_core.sql`: adds the admin Storage delete policy, so one admin can remove a batch uploaded by another admin. The review migration comment now points to `0018`.
+- `supabase/migrations/0016_vlm_commit_fix.sql`: redefines `vlm_commit_chunk` with a portable suffix check. The original used `ends_with(text, text)`, which PostgreSQL does not provide, so every chunk raised after its images were uploaded and the batch stayed at row 0. Apply this file after 0015. It is idempotent and changes no table, policy or bucket.
+
+Prep commands:
+
+```bash
+npm run prep:vlm -- --rows 800 --samples 50 --out data/prep/pixmo-50 --dev
+npm run prep:vlm -- --verify --out data/prep/pixmo-50
+```
+
+That is the exact command that produced `data/prep/pixmo-50`. `--rows` is the number of source rows to scan, and `--limit` is accepted as an alias for it. `--samples` is the number of grouped samples to keep. `--dev` reduces the defaults and fixes the sample seed. `--verify` re-reads an existing output folder, recomputes every file hash, decodes every image with sharp and downloads nothing. A larger run uses a larger scan and keep target:
+
+```bash
+npm run prep:vlm -- --rows 20000 --samples 500 --out data/prep/pixmo-500
+```
+
+The dataset server needs no token for this dataset. Rerunning the same output resumes from its local cache. A fully cached rerun reports zero downloaded bytes by design.
+
+Prepared hash rule: `image_source_sha256` is the original downloaded image verified by the prep script. `image_sha256` is the final WebP written to the images folder. The browser importer checks the file it actually reads against `image_sha256` only. Comparing that file to `image_source_sha256` can never work after resizing and is the bug this V2 fix removes. A tampered prepared file still fails with `image_sha256_mismatch`.
+
+Local import check, after 0015 and 0016 are applied:
+
+0. Paste `supabase/migrations/0016_vlm_commit_fix.sql` in the SQL editor and run it. Existing batches at row 0 can then retry the same chunk without re-uploading by hand.
+1. Run `npm run dev` and sign in as an admin.
+2. Open `/admin/upload` and choose the `VLM images` tab.
+3. Select `data/prep/pixmo-50/prepared.jsonl`.
+4. Select the `data/prep/pixmo-50/images` folder, or zip that folder and select the zip.
+5. Set 20 samples per chunk, then start or resume the batch.
+6. Check the preview, then load the next chunk. Images resize in the browser and go directly to the private `vlm-images` bucket.
+7. Confirm the batch list shows samples, duplicates and errors separately. A batch whose rows all failed must show `failed`, not `completed`. A failed image upload must show a readable error and a `Retry chunk` button, and must leave the batch at the same row.
+8. Reload and select the same file to resume. The resume anchor must match or the import must refuse the file.
+9. Use `Show samples` to delete one sample safely. Use `Delete batch` to see the safe preview, then confirm the protected work path with `DELETE` if needed.
+10. Open a batch from `Recent VLM batches`. The page scrolls to the batch card and shows its row errors and loaded samples. A batch with 0 samples has an enabled `Delete empty batch` button and needs no typed confirmation.
+
+Server action body limit stays at 2 MB. A chunk is at most 20 samples. The image bytes and the source images are never in that body.
+
+Supabase checks after an import:
+
+```sql
+select public.vlm_admin_status();
+select public.vlm_batches(20);
+select public.vlm_batch_errors('<batch uuid>', 0, 20);
+select public.vlm_batch_items('<batch uuid>', 20, 0);
+select public.vlm_storage_status();
+select name, (metadata->>'size')::bigint as bytes
+from storage.objects where bucket_id = 'vlm-images' order by created_at desc limit 10;
+```
+
+The SQL editor may raise `ADMIN_AUTH_REQUIRED` for the admin calls. That is expected outside an app session. Use the page for the signed in check.
+
+Rollback: V2 has no new migration. Remove the V2 files listed above, remove the `vlm-images: admin delete` policy from 0015 and rerun it, remove the `prep:vlm` script, the new test names and the `sharp` devDependency, then delete `data/prep/pixmo-50` if the generated dataset is not wanted. If 0015 was never applied, no database rollback is needed. Keep the V1 rollback block above for a full VLM removal.
+
+Known limits: `0015` is applied in the test Supabase project. `0016_vlm_commit_fix.sql` is written and not applied. The browser import was reproduced in the admin tab: all 20 images uploaded, then `vlm_commit_chunk` raised `function ends_with(text, text) does not exist` and the batch stayed at row 0. The new alert showed that message and a `Retry chunk` button. The earlier `image_sha256_mismatch` errors are gone and the prepared hashes match. A batch that has never loaded a sample is marked failed only when the commit succeeds with no loaded samples and at least one error or duplicate. The V3 `0017_vlm_drafts.sql` and V4 `0018_vlm_review.sql` work is still planned only.
+
+## V2 import fixes
+
+Three browser bugs were fixed after the first end to end test.
+
+1. `Load next chunk` committed nothing. Root cause: `vlm_commit_chunk` used `ends_with(v_path, '.' || v_ext)`. PostgreSQL has `starts_with(text, text)` but no `ends_with(text, text)`, so the function raised after the browser had already uploaded every image. The batch stayed at row 0 because the raise rolled back the chunk insert. Fix: `0016_vlm_commit_fix.sql` redefines the function with `right(v_path, char_length(v_ext) + 1) <> '.' || v_ext`, and `0015` now carries the same line for fresh installs. The migration is idempotent and touches only the function.
+2. Silent failures. The panel now surfaces the status check, image preparation, Storage upload and commit errors in one alert, scrolls the alert into view, and renders `Retry chunk` for a failed chunk. If every sample failed before the commit, the chunk is not sent and the batch does not advance. If only some images failed, the saved chunk is reported as an error and the failed rows stay in the row error list. `vlmUploadFailureSummary` and `vlmChunkUploadFailed` are pure helpers in `import-client.ts` with tests in `import-client.test.ts`.
+3. Empty or failed batch delete. The delete dialog enables `Delete empty batch` when the batch has 0 samples, even when it has row errors and chunk records. It removes the batch without the typed `DELETE` confirmation and says why in the dialog.
+4. `Open` on a recent batch did nothing visible. It now loads and shows the batch row errors, automatically opens the loaded sample list when the batch has samples, and scrolls the active batch card into view. `diag.jsonl` with 0 samples and 1 row error was used to check the empty delete path.
+
+Tests after the fixes: `npm run test:vlm` (115 passing), `npx tsc --noEmit` clean, `npm run lint` clean, `npm run build` clean. Browser checks used the real dev server, the real Supabase project and the prepared `pixmo-50` zip.
+
 ## Next phases
 
 L7b covers deployment and the live account path: hosting the Next.js app, the production domain `label.neuraflix.si`, Google login in Supabase Auth, SMTP for magic links, callback and redirect URLs for the deployed origin, and the neuraflix.si integration (links between the marketing site and the labeler). It does not change the phase L7a code.
@@ -244,3 +483,12 @@ All three are described in `ADMIN_UPLOAD_PLAN.md`. Do not start L8c until L8b an
 - Shared page container: reading and form routes cap at 60rem, OCR, review and admin at 88rem, all centred in the space right of the sidebar.
 - The account block opens a menu above it with the theme toggle (showing the current Light or Dark), Account and Sign out; the standalone top bar toggle is gone.
 - Global cursor rule in `src/app/globals.css`: pointer for interactive controls, not-allowed for disabled controls, text cursor kept for text fields.
+
+## Replace on OCR and theme menu close
+
+- Replace did nothing after an upload because the review card rendered a second hidden file input bound to the same `fileInputRef`. When that step unmounted, React detached the ref and set it to null, so the still mounted input at the top of the page was never pointed at and `ref.current.click()` had nothing to call. The review card input is gone; the one input at the top stays mounted at every step.
+- `openPicker` now clears `input.value` before `click()`, so choosing the same file again still fires `change`. `handleInputChange` already cleared it after a choice.
+- `processFile` now stops any in-flight draft save, deletes the stored draft for the outgoing page, then runs the existing `resetPageState`. Before this, the old IndexedDB draft was only replaced when the new page autosaved, which needs line detection to finish, so a reload during Straighten offered the old page. `resetPageState` also bumps the save token so a pending autosave cannot write the old page back. Line detection runs again from the newly decoded copy, and the old bitmap is closed through the existing retire path.
+- The theme item in the account menu now takes an `onSelect` callback and the menu passes `closeMenu(true)`, so picking a theme applies it, closes the menu and returns focus to the account button. Outside click and Escape were already wired and are unchanged.
+
+Manual check: upload a page, press Replace on Straighten and on Check lines, and confirm the picker opens and the new page replaces the old one with fresh lines. Pick the same file twice. Replace, reload during Straighten and confirm no old draft is offered. Open the account menu, pick a theme and confirm the menu closes with focus back on the account button, then check outside click and Escape.

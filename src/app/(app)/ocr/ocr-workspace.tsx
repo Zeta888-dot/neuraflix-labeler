@@ -736,6 +736,7 @@ export function OcrWorkspace({
   function resetPageState() {
     detectTokenRef.current += 1;
     submitRunRef.current += 1;
+    saveTokenRef.current += 1;
     submitCancelRef.current = true;
     submitStopRef.current = false;
     segmenterRef.current?.dispose();
@@ -804,6 +805,21 @@ export function OcrWorkspace({
         ),
       );
       return;
+    }
+
+    if (!mountedRef.current || token !== loadTokenRef.current) {
+      bitmap.close();
+      return;
+    }
+
+    // A replaced page must not leave its image and labels behind. Stop a save
+    // that is still in flight, then drop the stored draft before the new page
+    // starts, so a reload in the next step cannot offer the old one.
+    saveTokenRef.current += 1;
+    try {
+      await deleteOcrDraft(userId);
+    } catch {
+      // The new page overwrites the draft on its next save.
     }
 
     if (!mountedRef.current || token !== loadTokenRef.current) {
@@ -1694,7 +1710,12 @@ export function OcrWorkspace({
 
   function openPicker() {
     if (isSubmitting) return;
-    fileInputRef.current?.click();
+    const input = fileInputRef.current;
+    if (!input) return;
+    // A file input keeps its last value, so picking the same file again fires
+    // no change event. Clear it before every open, and again on change.
+    input.value = "";
+    input.click();
   }
 
   function handleInputChange(event: ChangeEvent<HTMLInputElement>) {
@@ -1974,6 +1995,9 @@ export function OcrWorkspace({
 
   return (
     <div className="mt-6">
+      {/* One input for the whole flow. It stays mounted at every step, because
+          Replace closes over this ref and a second input would detach it on
+          unmount. */}
       <input
         ref={fileInputRef}
         type="file"
@@ -2204,14 +2228,6 @@ export function OcrWorkspace({
                   </Button>
                 ) : null}
               </div>
-
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
-                className="hidden"
-                onChange={handleInputChange}
-              />
 
               {fileName ? (
                 <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-md bg-surface-2 px-3 py-2">

@@ -2,6 +2,7 @@ import {
   BookOpen,
   ChatsCircle,
   GearSix,
+  Images,
   ListChecks,
   Scan,
   SealCheck,
@@ -27,6 +28,7 @@ export const navItems: NavItem[] = [
   { href: "/dashboard", label: "Dashboard", icon: SquaresFour },
   { href: "/instructions", label: "Instructions", icon: ListChecks },
   { href: "/conversations", label: "Conversations", icon: ChatsCircle },
+  { href: "/vlm", label: "VLM images", icon: Images },
   { href: "/plain-text", label: "Plain text", icon: TextT },
   { href: "/ocr", label: "OCR pages", icon: Scan },
   {

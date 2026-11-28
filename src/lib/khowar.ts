@@ -81,13 +81,15 @@ export function isKhowarFieldName(value: unknown): value is KhowarFieldName {
   );
 }
 
+/** Blocking script thresholds, shared with the VLM locked-part rule. */
+export const KHOWAR_MIN_ARABIC_RATIO = 0.6;
+export const KHOWAR_MAX_LATIN_RATIO = 0.2;
+
 export type KhowarLetterStats = {
   letters: number;
   arabic: number;
   latin: number;
-};
-
-/** Letter counts used by the ratio rules. Digits and punctuation do not count. */
+};/** Letter counts used by the ratio rules. Digits and punctuation do not count. */
 export function khowarLetterStats(value: string): KhowarLetterStats {
   let letters = 0;
   let arabic = 0;
@@ -116,10 +118,10 @@ export function khowarTextError(value: string, source: string): string | null {
   if (text === "") return "This field is required";
 
   const stats = khowarLetterStats(text);
-  if (stats.letters === 0 || stats.arabic / stats.letters < 0.6) {
+  if (stats.letters === 0 || stats.arabic / stats.letters < KHOWAR_MIN_ARABIC_RATIO) {
     return "Write this in Perso-Arabic script. At least 60 percent of the letters must be Khowar letters.";
   }
-  if (stats.latin / stats.letters > 0.2) {
+  if (stats.latin / stats.letters > KHOWAR_MAX_LATIN_RATIO) {
     return "Too many Latin letters. Keep Latin letters under 20 percent of the text.";
   }
 
